@@ -1,0 +1,113 @@
+name: CI/CD
+
+on:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: ci-cd
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Build & Test
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_DB: tasks
+          POSTGRES_PASSWORD: test-only
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U postgres -d tasks"
+          --health-interval 5s --health-retries 10
+    steps:
+      - uses: actions/checkout@v7
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+        working-directory: backend
+      - run: pytest
+        working-directory: backend
+        env:
+          DB_PASSWORD: test-only   # временна база само за тестовете
+
+  build:
+    name: Containerize & Push
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      backend: ${{ steps.img.outputs.backend }}
+      frontend: ${{ steps.img.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v7
+      - id: img
+        run: |
+          owner="${GITHUB_REPOSITORY_OWNER,,}"
+          echo "backend=ghcr.io/$owner/vot-backend:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+          echo "frontend=ghcr.io/$owner/vot-frontend:$GITHUB_SHA" >> "$GITHUB_OUTPUT"
+      - uses: docker/setup-qemu-action@v4
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: ./backend
+          platforms: linux/arm64   # Mac с Apple Silicon
+          provenance: false
+          push: true
+          tags: ${{ steps.img.outputs.backend }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: ./frontend
+          platforms: linux/arm64
+          provenance: false
+          push: true
+          tags: ${{ steps.img.outputs.frontend }}
+
+  deploy:
+    name: Deploy to K8s
+    needs: build
+    runs-on: self-hosted
+    env:
+      BACKEND: ${{ needs.build.outputs.backend }}
+      FRONTEND: ${{ needs.build.outputs.frontend }}
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+      - name: Load images into Kind
+        run: |
+          docker pull "$BACKEND"
+          docker pull "$FRONTEND"
+          kind load docker-image "$BACKEND" "$FRONTEND" --name vot
+      - name: Apply manifests
+        env:
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          kubectl config use-context kind-vot
+          test -n "$DB_PASSWORD" || { echo "Липсва secret DB_PASSWORD"; exit 1; }
+          kubectl apply -f k8s/00-namespace.yaml
+          kubectl -n vot create secret generic db-secret \
+            --from-literal=DB_PASSWORD="$DB_PASSWORD" \
+            --dry-run=client -o yaml | kubectl apply -f -
+          sed -i.bak "s|vot-backend:v1|$BACKEND|" k8s/04-backend.yaml
+          sed -i.bak "s|vot-frontend:v1|$FRONTEND|" k8s/05-frontend.yaml
+          kubectl apply -f k8s/
+      - name: Wait for rollout
+        run: |
+          kubectl -n vot rollout status statefulset/db --timeout=120s
+          kubectl -n vot rollout status deployment/backend --timeout=180s
+          kubectl -n vot rollout status deployment/frontend --timeout=120s

@@ -1,0 +1,19 @@
+apiVersion: v1
+kind: PersistentVolume
+metadata: {name: vot-postgres-pv}
+spec:
+  storageClassName: manual
+  capacity: {storage: 1Gi}
+  accessModes: [ReadWriteOnce]
+  persistentVolumeReclaimPolicy: Retain
+  hostPath: {path: /var/local/vot-postgres}
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: postgres-pvc, namespace: vot}
+spec:
+  storageClassName: manual
+  volumeName: vot-postgres-pv
+  accessModes: [ReadWriteOnce]
+  resources:
+    requests: {storage: 1Gi}

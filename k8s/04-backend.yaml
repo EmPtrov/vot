@@ -1,0 +1,36 @@
+apiVersion: v1
+kind: Service
+metadata: {name: backend, namespace: vot}
+spec:
+  type: ClusterIP
+  selector: {app: backend}
+  ports: [{port: 8000}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: backend, namespace: vot}
+spec:
+  replicas: 2
+  selector:
+    matchLabels: {app: backend}
+  template:
+    metadata:
+      labels: {app: backend}
+    spec:
+      securityContext: {runAsNonRoot: true, runAsUser: 10001}
+      containers:
+        - name: backend
+          image: vot-backend:v1
+          imagePullPolicy: IfNotPresent
+          ports: [{containerPort: 8000}]
+          envFrom:
+            - configMapRef: {name: app-config}
+            - secretRef: {name: db-secret}
+          startupProbe:
+            httpGet: {path: /health, port: 8000}
+            periodSeconds: 5
+            failureThreshold: 30
+          readinessProbe:
+            httpGet: {path: /ready, port: 8000}
+          livenessProbe:
+            httpGet: {path: /health, port: 8000}
